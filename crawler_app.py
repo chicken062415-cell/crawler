@@ -50,7 +50,12 @@ class ImageCrawlerApp(ctk.CTk):
         self.start_btn.pack(side="left", padx=5)
 
         self.stop_btn = ctk.CTkButton(
-            self.btn_frame, text="중지", fg_color="red", hover_color="darkred", state="disabled", command=self.stop_crawling
+            self.btn_frame,
+            text="중지",
+            fg_color="red",
+            hover_color="darkred",
+            state="disabled",
+            command=self.stop_crawling,
         )
         self.stop_btn.pack(side="left", padx=5)
 
@@ -73,7 +78,6 @@ class ImageCrawlerApp(ctk.CTk):
         self.update_status("중지 요청됨... 현재 진행 중인 작업을 마무리합니다.", "orange")
 
     def start_thread(self):
-        # 메인 스레드에서 UI 값 읽기 및 사전 검증
         sample_url = self.url_entry.get().strip()
         use_js = self.js_mode_var.get()
 
@@ -123,7 +127,6 @@ class ImageCrawlerApp(ctk.CTk):
                 break
             last_height = new_height
 
-        # 스크롤 직후 지연 로딩된 이미지 요청이 완료될 시간 확보
         try:
             pw_page.wait_for_load_state("networkidle", timeout=2000)
         except PlaywrightTimeoutError:
@@ -198,7 +201,6 @@ class ImageCrawlerApp(ctk.CTk):
                 )
                 pw_page = context.new_page()
 
-                # 폰트/미디어 차단으로 렌더링 속도 향상
                 pw_page.route(
                     "**/*",
                     lambda route: route.abort()
@@ -279,7 +281,6 @@ class ImageCrawlerApp(ctk.CTk):
 
                 prev_page_urls = current_page_urls
 
-                # 병렬 다운로드 후 원래 인덱스 순서를 유지하며 파일 저장
                 results = {}
                 with ThreadPoolExecutor(max_workers=5) as executor:
                     future_to_idx = {
