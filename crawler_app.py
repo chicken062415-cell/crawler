@@ -36,7 +36,7 @@ CONTENT_TYPE_EXT = {
 class ImageCrawlerApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("이미지 자동 수집기 v5.3 (동적 JS/누락 재검증)")
+        self.title("이미지 자동 수집기 v5.4 (동적 JS/전체·마지막페이지 재검증)")
         self.geometry("520x400")
         self.is_running = False
 
@@ -86,6 +86,12 @@ class ImageCrawlerApp(ctk.CTk):
     def stop_crawling(self):
         self.is_running = False
         self.update_status("중지 요청됨... 현재 진행 중인 작업을 마무리합니다.", "orange")
+
+    def sleep_interruptible(self, seconds: float):
+        """중지 버튼에 빠르게 반응할 수 있는 분할 대기"""
+        end_time = time.time() + seconds
+        while time.time() < end_time and self.is_running:
+            time.sleep(min(0.5, max(0.0, end_time - time.time())))
 
     def start_thread(self):
         sample_url = self.url_entry.get().strip()
@@ -266,24 +272,29 @@ class ImageCrawlerApp(ctk.CTk):
             return res.status_code, res.text, urls
 
     def download_single_image(self, session, url):
+        """('ok', data, ext) / ('skip', None, None) / ('retry', None, None) 반환"""
         if not self.is_running:
-            return None
+            return "retry", None, None
         try:
             res = session.get(url, timeout=12)
-            if res.status_code != 200 or len(res.content) < 10240:
-                return None
+            if res.status_code in (404, 410):
+                return "skip", None, None
+            if res.status_code != 200:
+                return "retry", None, None
+            if len(res.content) < 10240:
+                return "skip", None, None
 
             ext = os.path.splitext(urlparse(url).path)[1].lower()
             if ext not in [".jpg", ".jpeg", ".png", ".webp", ".gif"]:
                 content_type = res.headers.get("Content-Type", "").split(";")[0].strip().lower()
                 ext = CONTENT_TYPE_EXT.get(content_type, ".jpg")
 
-            return res.content, ext
+            return "ok", res.content, ext
         except Exception:
-            return None
+            return "retry", None, None
 
-    def download_urls_batch(self, session, urls, save_dir, page_num, start_index, downloaded_set):
-        """주어진 URL 목록을 병렬 다운로드하고, 실패한 URL은 1회 자동 재시도"""
+    def download_urls_batch(self, session, urls, save_dir, page_num, start_index, downloaded_set, skipped_set):
+        """주어진 URL 목록을 병렬 다운로드하고, 일시적 실패 항목은 1회 자동 재시도"""
         if not urls:
             return 0
 
@@ -300,34 +311,36 @@ class ImageCrawlerApp(ctk.CTk):
             return results
 
         results = _run_pool(urls)
-        failed_indices = [idx for idx, data in results.items() if data is None]
+        retry_indices = [idx for idx, (status, _, _) in results.items() if status == "retry"]
 
-        # 다운로드 실패 항목 1회 재시도
-        if failed_indices and self.is_running:
+        if retry_indices and self.is_running:
             time.sleep(1.5)
-            retry_urls = [urls[i] for i in failed_indices]
+            retry_urls = [urls[i] for i in retry_indices]
             retry_results = _run_pool(retry_urls)
-            for pos, orig_idx in enumerate(failed_indices):
-                if retry_results.get(pos) is not None:
-                    results[orig_idx] = retry_results[pos]
+            for pos, orig_idx in enumerate(retry_indices):
+                results[orig_idx] = retry_results[pos]
 
         saved_now = 0
         for idx in sorted(results.keys()):
-            data = results[idx]
-            if data is None:
+            status, img_data, ext = results[idx]
+            url = urls[idx]
+            if status == "skip":
+                skipped_set.add(url)
                 continue
-            img_data, ext = data
+            if status != "ok" or img_data is None:
+                continue
+
             saved_now += 1
             file_idx = start_index + saved_now
             filename = f"p{page_num:03d}_{file_idx:03d}{ext}"
             with open(os.path.join(save_dir, filename), "wb") as f:
                 f.write(img_data)
-            downloaded_set.add(urls[idx])
+            downloaded_set.add(url)
 
         return saved_now
 
     def verify_and_recover_page(self, prev_page, record, session, pw_page, context, save_dir, use_js):
-        """마지막 페이지가 아님이 확정된 페이지가 20장 미만일 때 정밀 재검증 및 누락분 다운로드"""
+        """마지막 페이지가 아닌 페이지가 20장 미만일 때 정밀 재검증 및 누락분 다운로드"""
         recovered_total = 0
         for attempt in range(1, 3):
             if not self.is_running or record["saved_count"] >= MIN_IMAGES_NON_LAST_PAGE:
@@ -350,10 +363,13 @@ class ImageCrawlerApp(ctk.CTk):
             if status_code != 200 or not self.is_running:
                 break
 
-            missing_urls = [u for u in refreshed_urls if u not in record["downloaded_urls"]]
+            missing_urls = [
+                u
+                for u in refreshed_urls
+                if u not in record["downloaded_urls"] and u not in record["skipped_urls"]
+            ]
             if not missing_urls:
-                # URL은 더 없지만 기존에 아직 안 받아진 URL이 없다면 다음 시도로 넘어가기 전 잠깐 대기
-                time.sleep(1.5)
+                self.sleep_interruptible(1.5)
                 continue
 
             added = self.download_urls_batch(
@@ -363,9 +379,69 @@ class ImageCrawlerApp(ctk.CTk):
                 prev_page,
                 record["saved_count"],
                 record["downloaded_urls"],
+                record["skipped_urls"],
             )
             record["saved_count"] += added
             recovered_total += added
+
+        return recovered_total
+
+    def verify_and_recover_last_page(self, last_page, record, session, pw_page, context, save_dir, use_js):
+        """마지막 페이지 다운로드 후 3초 대기 -> 전체 그림 수와 비교 -> 누락 시 재다운로드 반복"""
+        recovered_total = 0
+        max_rounds = 8
+
+        for round_idx in range(1, max_rounds + 1):
+            if not self.is_running:
+                break
+
+            self.update_status(
+                f"마지막 페이지({last_page}p) 누락 확인 대기 중... (3초 후 검증 {round_idx}회차)",
+                "blue",
+            )
+            self.sleep_interruptible(3.0)
+            if not self.is_running:
+                break
+
+            status_code, _, refreshed_urls = self.fetch_page_urls(
+                session,
+                pw_page,
+                context,
+                record["url"],
+                use_js,
+                step_sleep=1.0,
+                final_wait=8.0,
+            )
+            if status_code != 200 or not self.is_running:
+                break
+
+            missing_urls = [
+                u
+                for u in refreshed_urls
+                if u not in record["downloaded_urls"] and u not in record["skipped_urls"]
+            ]
+
+            if not missing_urls:
+                break
+
+            self.update_status(
+                f"마지막 페이지({last_page}p) 누락 {len(missing_urls)}장 발견 — 추가 다운로드 중...",
+                "orange",
+            )
+            added = self.download_urls_batch(
+                session,
+                missing_urls,
+                save_dir,
+                last_page,
+                record["saved_count"],
+                record["downloaded_urls"],
+                record["skipped_urls"],
+            )
+            record["saved_count"] += added
+            recovered_total += added
+
+            if added == 0:
+                break
 
         return recovered_total
 
@@ -412,6 +488,7 @@ class ImageCrawlerApp(ctk.CTk):
             prev_page_urls = []
             page_records = {}
             incomplete_pages = []
+            reached_end_naturally = False
 
             while self.is_running:
                 self.update_status(f"{page} 페이지 탐색 및 이미지 로딩 대기 중... (현재까지 {total_count}장 저장)", "blue")
@@ -436,14 +513,14 @@ class ImageCrawlerApp(ctk.CTk):
                     if page == 1:
                         self.update_status("1페이지에서 이미지를 찾지 못했습니다. debug_report.txt를 확인해주세요!", "red")
                     else:
-                        self.update_status(f"마지막 페이지({page - 1}p)까지 완료! 총 {total_count}장 저장됨", "green")
+                        reached_end_naturally = True
                     break
 
                 if current_page_urls == prev_page_urls:
-                    self.update_status(f"마지막 페이지({page - 1}p) 도달 완료! 총 {total_count}장 저장됨", "green")
+                    reached_end_naturally = True
                     break
 
-                # 현재 페이지가 정상 존재하므로 직전 페이지(page - 1)는 마지막 페이지가 아님이 확정됨 -> 20장 미만 시 누락 재검증
+                # 직전 페이지(page - 1)가 마지막 페이지가 아님이 확정됨 -> 20장 미만 시 누락 재검증
                 if page > 1 and (page - 1) in page_records:
                     prev_rec = page_records[page - 1]
                     if prev_rec["saved_count"] < MIN_IMAGES_NON_LAST_PAGE:
@@ -464,13 +541,15 @@ class ImageCrawlerApp(ctk.CTk):
                 )
 
                 downloaded_set = set()
+                skipped_set = set()
                 page_saved = self.download_urls_batch(
-                    session, current_page_urls, save_dir, page, 0, downloaded_set
+                    session, current_page_urls, save_dir, page, 0, downloaded_set, skipped_set
                 )
                 total_count += page_saved
                 page_records[page] = {
                     "url": target_url,
                     "downloaded_urls": downloaded_set,
+                    "skipped_urls": skipped_set,
                     "saved_count": page_saved,
                 }
 
@@ -485,11 +564,22 @@ class ImageCrawlerApp(ctk.CTk):
                     self.update_status("이미지 태그는 찾았으나 실제 다운로드가 차단되었습니다. debug_report.txt를 확인하세요.", "red")
                     break
                 elif page_saved == 0 and page > 1:
-                    self.update_status(f"더 이상 저장할 이미지가 없어 종료합니다. 총 {total_count}장", "green")
+                    reached_end_naturally = True
                     break
 
                 page += 1
                 time.sleep(1)
+
+            # 마지막 페이지 누락 보완 (3초 대기 후 전체 그림 수 대조 및 반복 재수집)
+            if reached_end_naturally and self.is_running and last_saved_page in page_records:
+                last_rec = page_records[last_saved_page]
+                recovered_last = self.verify_and_recover_last_page(
+                    last_saved_page, last_rec, session, pw_page, context, save_dir, use_js
+                )
+                total_count += recovered_last
+                self.update_status(
+                    f"마지막 페이지({last_saved_page}p) 검증 완료! 총 {total_count}장 저장됨", "green"
+                )
 
             if total_count > 0:
                 msg = f"총 {last_saved_page}페이지에서 {total_count}장의 이미지를 저장했습니다."
