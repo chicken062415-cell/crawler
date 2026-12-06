@@ -9,6 +9,14 @@ from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 import customtkinter as ctk
 from tkinter import messagebox
+
+# PyInstaller(.exe) 실행 시 로컬에 설치된 Playwright 브라우저 폴더를 정확히 찾도록 설정
+if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = os.path.join(
+        os.environ.get("LOCALAPPDATA", os.path.expanduser("~\\AppData\\Local")),
+        "ms-playwright",
+    )
+
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
 ctk.set_appearance_mode("System")
@@ -26,7 +34,7 @@ CONTENT_TYPE_EXT = {
 class ImageCrawlerApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("이미지 자동 수집기 v5.1 (동적 JS/병렬 최적화)")
+        self.title("이미지 자동 수집기 v5.2 (동적 JS/지연로딩 강화)")
         self.geometry("520x400")
         self.is_running = False
 
@@ -111,41 +119,12 @@ class ImageCrawlerApp(ctk.CTk):
             f.write("\n=== 페이지 본문 HTML 일부 (상단 1500자) ===\n")
             f.write(html_text[:1500])
 
-    def scroll_page(self, pw_page, max_scrolls=15):
-        """Lazy Loading 이미지를 불러오기 위해 페이지 하단까지 단계적으로 스크롤"""
-        get_height_js = "document.documentElement.scrollHeight || (document.body ? document.body.scrollHeight : 0)"
-        last_height = pw_page.evaluate(get_height_js)
-
-        for _ in range(max_scrolls):
-            if not self.is_running:
-                break
-            pw_page.evaluate("window.scrollBy(0, window.innerHeight * 0.85)")
-            time.sleep(0.4)
-            new_height = pw_page.evaluate(get_height_js)
-            current_pos = pw_page.evaluate("window.scrollY + window.innerHeight")
-            if current_pos >= new_height and new_height == last_height:
-                break
-            last_height = new_height
-
-        try:
-            pw_page.wait_for_load_state("networkidle", timeout=2000)
-        except PlaywrightTimeoutError:
-            pass
-
-    def extract_image_url(self, img):
-        """다양한 지연 로딩 속성 및 srcset에서 유효한 이미지 URL 추출"""
-        candidates = [
-            img.get("data-src"),
-            img.get("data-original"),
-            img.get("data-lazy"),
-            img.get("data-lazy-src"),
-            img.get("src"),
-        ]
+    def pick_valid_url(self, candidates, srcset=""):
+        """후보 URL 및 srcset에서 data:image를 제외한 유효한 URL 선택"""
         for url in candidates:
             if url and not url.strip().startswith("data:image"):
                 return url.strip()
 
-        srcset = img.get("srcset") or img.get("data-srcset")
         if srcset:
             parts = [item.strip().split(" ")[0] for item in srcset.split(",") if item.strip()]
             for url in reversed(parts):
@@ -153,12 +132,114 @@ class ImageCrawlerApp(ctk.CTk):
                     return url
         return None
 
+    def extract_image_url(self, img):
+        """BeautifulSoup <img> 태그에서 유효한 이미지 URL 추출 (정적 모드용)"""
+        candidates = [
+            img.get("data-src"),
+            img.get("data-original"),
+            img.get("data-lazy"),
+            img.get("data-lazy-src"),
+            img.get("src"),
+        ]
+        srcset = img.get("srcset") or img.get("data-srcset") or ""
+        return self.pick_valid_url(candidates, srcset)
+
+    def collect_dom_images(self, pw_page, target_url, collected_urls):
+        """현재 브라우저 DOM에 있는 모든 <img> 주소를 순서대로 누적 수집"""
+        img_items = pw_page.evaluate(
+            """() => {
+                return Array.from(document.querySelectorAll('img')).map(img => ({
+                    currentSrc: img.currentSrc || '',
+                    dataSrc: img.getAttribute('data-src') || '',
+                    dataOriginal: img.getAttribute('data-original') || '',
+                    dataLazy: img.getAttribute('data-lazy') || '',
+                    dataLazySrc: img.getAttribute('data-lazy-src') || '',
+                    src: img.getAttribute('src') || '',
+                    srcset: img.getAttribute('srcset') || img.getAttribute('data-srcset') || ''
+                }));
+            }"""
+        )
+
+        for item in img_items:
+            raw_url = self.pick_valid_url(
+                [
+                    item["dataSrc"],
+                    item["dataOriginal"],
+                    item["dataLazy"],
+                    item["dataLazySrc"],
+                    item["currentSrc"],
+                    item["src"],
+                ],
+                item["srcset"],
+            )
+            if not raw_url:
+                continue
+
+            full_img_url = urljoin(target_url, raw_url)
+            url_path = urlparse(full_img_url).path.lower()
+            if any(kw in url_path for kw in [".svg", "logo", "icon", "banner"]):
+                continue
+
+            if full_img_url not in collected_urls:
+                collected_urls.append(full_img_url)
+
+    def wait_for_images_complete(self, pw_page, timeout_sec=8):
+        """페이지 내 이미지들이 로딩을 완료할 때까지 대기"""
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline and self.is_running:
+            all_done = pw_page.evaluate(
+                """() => {
+                    const imgs = Array.from(document.images);
+                    if (imgs.length === 0) return true;
+                    return imgs.every(img => img.complete || !img.getAttribute('src'));
+                }"""
+            )
+            if all_done:
+                break
+            time.sleep(0.5)
+
+    def scroll_and_collect(self, pw_page, target_url, max_scrolls=50):
+        """천천히 스크롤하면서 지연 로딩 이미지를 끝까지 깨우고 URL 누적 수집"""
+        collected_urls = []
+        get_height_js = "document.documentElement.scrollHeight || (document.body ? document.body.scrollHeight : 0)"
+
+        # 스크롤 전 상단 이미지 먼저 수집
+        self.collect_dom_images(pw_page, target_url, collected_urls)
+        last_height = pw_page.evaluate(get_height_js)
+
+        for _ in range(max_scrolls):
+            if not self.is_running:
+                break
+
+            pw_page.evaluate("window.scrollBy(0, window.innerHeight * 0.75)")
+            time.sleep(0.7)
+
+            # 현재 화면에서 새로 뜬 이미지 로딩 대기 및 수집
+            self.wait_for_images_complete(pw_page, timeout_sec=2.0)
+            self.collect_dom_images(pw_page, target_url, collected_urls)
+
+            new_height = pw_page.evaluate(get_height_js)
+            current_pos = pw_page.evaluate("window.scrollY + window.innerHeight")
+            if current_pos >= new_height and new_height == last_height:
+                break
+            last_height = new_height
+
+        # 바닥 도달 후 늦게 뜨는 이미지까지 최종 대기 및 수집
+        try:
+            pw_page.wait_for_load_state("networkidle", timeout=4000)
+        except PlaywrightTimeoutError:
+            pass
+
+        self.wait_for_images_complete(pw_page, timeout_sec=6.0)
+        self.collect_dom_images(pw_page, target_url, collected_urls)
+        return collected_urls
+
     def download_single_image(self, session, url):
         """개별 이미지 다운로드 (병렬 워커용)"""
         if not self.is_running:
             return None
         try:
-            res = session.get(url, timeout=10)
+            res = session.get(url, timeout=12)
             if res.status_code != 200 or len(res.content) < 10240:
                 return None
 
@@ -214,19 +295,19 @@ class ImageCrawlerApp(ctk.CTk):
             prev_page_urls = []
 
             while self.is_running:
-                self.update_status(f"{page} 페이지 탐색 중... (현재까지 {total_count}장 저장)", "blue")
+                self.update_status(f"{page} 페이지 탐색 및 이미지 로딩 대기 중... (현재까지 {total_count}장 저장)", "blue")
                 target_url = re.sub(r'([?&]page=)\d+', rf'\g<1>{page}', sample_url)
                 session.headers.update({"Referer": target_url})
 
                 if use_js:
-                    response = pw_page.goto(target_url, wait_until="domcontentloaded", timeout=20000)
+                    response = pw_page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
                     status_code = response.status if response else 0
                     try:
-                        pw_page.wait_for_load_state("networkidle", timeout=6000)
+                        pw_page.wait_for_load_state("networkidle", timeout=8000)
                     except PlaywrightTimeoutError:
                         pass
 
-                    self.scroll_page(pw_page)
+                    current_page_urls = self.scroll_and_collect(pw_page, target_url)
                     html_text = pw_page.content()
 
                     for cookie in context.cookies():
@@ -241,32 +322,29 @@ class ImageCrawlerApp(ctk.CTk):
                     status_code = res.status_code
                     html_text = res.text
 
+                    soup_static = BeautifulSoup(html_text, "html.parser")
+                    current_page_urls = []
+                    for img in soup_static.select("img"):
+                        img_url = self.extract_image_url(img)
+                        if not img_url:
+                            continue
+                        full_img_url = urljoin(target_url, img_url)
+                        url_path = urlparse(full_img_url).path.lower()
+                        if any(kw in url_path for kw in [".svg", "logo", "icon", "banner"]):
+                            continue
+                        if full_img_url not in current_page_urls:
+                            current_page_urls.append(full_img_url)
+
                 if not self.is_running:
                     break
 
-                soup = BeautifulSoup(html_text, "html.parser")
-                images = soup.select("img")
-
                 if page == 1:
-                    self.save_debug_report(target_url, use_js, status_code, html_text, soup, images)
+                    soup = BeautifulSoup(html_text, "html.parser")
+                    self.save_debug_report(target_url, use_js, status_code, html_text, soup, soup.select("img"))
 
                 if status_code != 200:
                     self.update_status(f"접속 차단 또는 오류 (코드 {status_code}). debug_report.txt를 확인하세요.", "red")
                     break
-
-                current_page_urls = []
-                for img in images:
-                    img_url = self.extract_image_url(img)
-                    if not img_url:
-                        continue
-
-                    full_img_url = urljoin(target_url, img_url)
-                    url_path = urlparse(full_img_url).path.lower()
-                    if any(kw in url_path for kw in [".svg", "logo", "icon", "banner"]):
-                        continue
-
-                    if full_img_url not in current_page_urls:
-                        current_page_urls.append(full_img_url)
 
                 if not current_page_urls:
                     if page == 1:
@@ -280,6 +358,9 @@ class ImageCrawlerApp(ctk.CTk):
                     break
 
                 prev_page_urls = current_page_urls
+                self.update_status(
+                    f"{page} 페이지 이미지 {len(current_page_urls)}개 발견, 다운로드 중...", "blue"
+                )
 
                 results = {}
                 with ThreadPoolExecutor(max_workers=5) as executor:
