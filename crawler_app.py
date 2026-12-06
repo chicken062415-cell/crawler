@@ -22,6 +22,8 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 ctk.set_appearance_mode("System")
 ctk.set_default_color_theme("blue")
 
+MIN_IMAGES_NON_LAST_PAGE = 20
+
 CONTENT_TYPE_EXT = {
     "image/jpeg": ".jpg",
     "image/jpg": ".jpg",
@@ -34,7 +36,7 @@ CONTENT_TYPE_EXT = {
 class ImageCrawlerApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("이미지 자동 수집기 v5.2 (동적 JS/지연로딩 강화)")
+        self.title("이미지 자동 수집기 v5.3 (동적 JS/누락 재검증)")
         self.geometry("520x400")
         self.is_running = False
 
@@ -120,7 +122,6 @@ class ImageCrawlerApp(ctk.CTk):
             f.write(html_text[:1500])
 
     def pick_valid_url(self, candidates, srcset=""):
-        """후보 URL 및 srcset에서 data:image를 제외한 유효한 URL 선택"""
         for url in candidates:
             if url and not url.strip().startswith("data:image"):
                 return url.strip()
@@ -133,7 +134,6 @@ class ImageCrawlerApp(ctk.CTk):
         return None
 
     def extract_image_url(self, img):
-        """BeautifulSoup <img> 태그에서 유효한 이미지 URL 추출 (정적 모드용)"""
         candidates = [
             img.get("data-src"),
             img.get("data-original"),
@@ -145,7 +145,6 @@ class ImageCrawlerApp(ctk.CTk):
         return self.pick_valid_url(candidates, srcset)
 
     def collect_dom_images(self, pw_page, target_url, collected_urls):
-        """현재 브라우저 DOM에 있는 모든 <img> 주소를 순서대로 누적 수집"""
         img_items = pw_page.evaluate(
             """() => {
                 return Array.from(document.querySelectorAll('img')).map(img => ({
@@ -183,8 +182,7 @@ class ImageCrawlerApp(ctk.CTk):
             if full_img_url not in collected_urls:
                 collected_urls.append(full_img_url)
 
-    def wait_for_images_complete(self, pw_page, timeout_sec=8):
-        """페이지 내 이미지들이 로딩을 완료할 때까지 대기"""
+    def wait_for_images_complete(self, pw_page, timeout_sec=8.0):
         deadline = time.time() + timeout_sec
         while time.time() < deadline and self.is_running:
             all_done = pw_page.evaluate(
@@ -198,12 +196,10 @@ class ImageCrawlerApp(ctk.CTk):
                 break
             time.sleep(0.5)
 
-    def scroll_and_collect(self, pw_page, target_url, max_scrolls=50):
-        """천천히 스크롤하면서 지연 로딩 이미지를 끝까지 깨우고 URL 누적 수집"""
+    def scroll_and_collect(self, pw_page, target_url, max_scrolls=50, step_sleep=0.7, final_wait=6.0):
         collected_urls = []
         get_height_js = "document.documentElement.scrollHeight || (document.body ? document.body.scrollHeight : 0)"
 
-        # 스크롤 전 상단 이미지 먼저 수집
         self.collect_dom_images(pw_page, target_url, collected_urls)
         last_height = pw_page.evaluate(get_height_js)
 
@@ -212,9 +208,8 @@ class ImageCrawlerApp(ctk.CTk):
                 break
 
             pw_page.evaluate("window.scrollBy(0, window.innerHeight * 0.75)")
-            time.sleep(0.7)
+            time.sleep(step_sleep)
 
-            # 현재 화면에서 새로 뜬 이미지 로딩 대기 및 수집
             self.wait_for_images_complete(pw_page, timeout_sec=2.0)
             self.collect_dom_images(pw_page, target_url, collected_urls)
 
@@ -224,18 +219,53 @@ class ImageCrawlerApp(ctk.CTk):
                 break
             last_height = new_height
 
-        # 바닥 도달 후 늦게 뜨는 이미지까지 최종 대기 및 수집
         try:
             pw_page.wait_for_load_state("networkidle", timeout=4000)
         except PlaywrightTimeoutError:
             pass
 
-        self.wait_for_images_complete(pw_page, timeout_sec=6.0)
+        self.wait_for_images_complete(pw_page, timeout_sec=final_wait)
         self.collect_dom_images(pw_page, target_url, collected_urls)
         return collected_urls
 
+    def fetch_page_urls(self, session, pw_page, context, target_url, use_js, step_sleep=0.7, final_wait=6.0):
+        session.headers.update({"Referer": target_url})
+        if use_js:
+            response = pw_page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
+            status_code = response.status if response else 0
+            try:
+                pw_page.wait_for_load_state("networkidle", timeout=8000)
+            except PlaywrightTimeoutError:
+                pass
+
+            urls = self.scroll_and_collect(pw_page, target_url, step_sleep=step_sleep, final_wait=final_wait)
+            html_text = pw_page.content()
+
+            for cookie in context.cookies():
+                session.cookies.set(
+                    cookie["name"],
+                    cookie["value"],
+                    domain=cookie.get("domain", ""),
+                    path=cookie.get("path", "/"),
+                )
+            return status_code, html_text, urls
+        else:
+            res = session.get(target_url, timeout=15)
+            soup_static = BeautifulSoup(res.text, "html.parser")
+            urls = []
+            for img in soup_static.select("img"):
+                img_url = self.extract_image_url(img)
+                if not img_url:
+                    continue
+                full_img_url = urljoin(target_url, img_url)
+                url_path = urlparse(full_img_url).path.lower()
+                if any(kw in url_path for kw in [".svg", "logo", "icon", "banner"]):
+                    continue
+                if full_img_url not in urls:
+                    urls.append(full_img_url)
+            return res.status_code, res.text, urls
+
     def download_single_image(self, session, url):
-        """개별 이미지 다운로드 (병렬 워커용)"""
         if not self.is_running:
             return None
         try:
@@ -251,6 +281,93 @@ class ImageCrawlerApp(ctk.CTk):
             return res.content, ext
         except Exception:
             return None
+
+    def download_urls_batch(self, session, urls, save_dir, page_num, start_index, downloaded_set):
+        """주어진 URL 목록을 병렬 다운로드하고, 실패한 URL은 1회 자동 재시도"""
+        if not urls:
+            return 0
+
+        def _run_pool(target_urls):
+            results = {}
+            with ThreadPoolExecutor(max_workers=5) as executor:
+                future_to_idx = {
+                    executor.submit(self.download_single_image, session, url): idx
+                    for idx, url in enumerate(target_urls)
+                }
+                for future in as_completed(future_to_idx):
+                    idx = future_to_idx[future]
+                    results[idx] = future.result()
+            return results
+
+        results = _run_pool(urls)
+        failed_indices = [idx for idx, data in results.items() if data is None]
+
+        # 다운로드 실패 항목 1회 재시도
+        if failed_indices and self.is_running:
+            time.sleep(1.5)
+            retry_urls = [urls[i] for i in failed_indices]
+            retry_results = _run_pool(retry_urls)
+            for pos, orig_idx in enumerate(failed_indices):
+                if retry_results.get(pos) is not None:
+                    results[orig_idx] = retry_results[pos]
+
+        saved_now = 0
+        for idx in sorted(results.keys()):
+            data = results[idx]
+            if data is None:
+                continue
+            img_data, ext = data
+            saved_now += 1
+            file_idx = start_index + saved_now
+            filename = f"p{page_num:03d}_{file_idx:03d}{ext}"
+            with open(os.path.join(save_dir, filename), "wb") as f:
+                f.write(img_data)
+            downloaded_set.add(urls[idx])
+
+        return saved_now
+
+    def verify_and_recover_page(self, prev_page, record, session, pw_page, context, save_dir, use_js):
+        """마지막 페이지가 아님이 확정된 페이지가 20장 미만일 때 정밀 재검증 및 누락분 다운로드"""
+        recovered_total = 0
+        for attempt in range(1, 3):
+            if not self.is_running or record["saved_count"] >= MIN_IMAGES_NON_LAST_PAGE:
+                break
+
+            self.update_status(
+                f"{prev_page}p 누락 감지 ({record['saved_count']}장 < {MIN_IMAGES_NON_LAST_PAGE}장) "
+                f"— 재검증 중 ({attempt}/2)...",
+                "orange",
+            )
+            status_code, _, refreshed_urls = self.fetch_page_urls(
+                session,
+                pw_page,
+                context,
+                record["url"],
+                use_js,
+                step_sleep=1.2,
+                final_wait=10.0,
+            )
+            if status_code != 200 or not self.is_running:
+                break
+
+            missing_urls = [u for u in refreshed_urls if u not in record["downloaded_urls"]]
+            if not missing_urls:
+                # URL은 더 없지만 기존에 아직 안 받아진 URL이 없다면 다음 시도로 넘어가기 전 잠깐 대기
+                time.sleep(1.5)
+                continue
+
+            added = self.download_urls_batch(
+                session,
+                missing_urls,
+                save_dir,
+                prev_page,
+                record["saved_count"],
+                record["downloaded_urls"],
+            )
+            record["saved_count"] += added
+            recovered_total += added
+
+        return recovered_total
 
     def crawl_images(self, sample_url: str, use_js: bool):
         browser = None
@@ -293,47 +410,16 @@ class ImageCrawlerApp(ctk.CTk):
             last_saved_page = 0
             page = 1
             prev_page_urls = []
+            page_records = {}
+            incomplete_pages = []
 
             while self.is_running:
                 self.update_status(f"{page} 페이지 탐색 및 이미지 로딩 대기 중... (현재까지 {total_count}장 저장)", "blue")
                 target_url = re.sub(r'([?&]page=)\d+', rf'\g<1>{page}', sample_url)
-                session.headers.update({"Referer": target_url})
 
-                if use_js:
-                    response = pw_page.goto(target_url, wait_until="domcontentloaded", timeout=25000)
-                    status_code = response.status if response else 0
-                    try:
-                        pw_page.wait_for_load_state("networkidle", timeout=8000)
-                    except PlaywrightTimeoutError:
-                        pass
-
-                    current_page_urls = self.scroll_and_collect(pw_page, target_url)
-                    html_text = pw_page.content()
-
-                    for cookie in context.cookies():
-                        session.cookies.set(
-                            cookie["name"],
-                            cookie["value"],
-                            domain=cookie.get("domain", ""),
-                            path=cookie.get("path", "/"),
-                        )
-                else:
-                    res = session.get(target_url, timeout=15)
-                    status_code = res.status_code
-                    html_text = res.text
-
-                    soup_static = BeautifulSoup(html_text, "html.parser")
-                    current_page_urls = []
-                    for img in soup_static.select("img"):
-                        img_url = self.extract_image_url(img)
-                        if not img_url:
-                            continue
-                        full_img_url = urljoin(target_url, img_url)
-                        url_path = urlparse(full_img_url).path.lower()
-                        if any(kw in url_path for kw in [".svg", "logo", "icon", "banner"]):
-                            continue
-                        if full_img_url not in current_page_urls:
-                            current_page_urls.append(full_img_url)
+                status_code, html_text, current_page_urls = self.fetch_page_urls(
+                    session, pw_page, context, target_url, use_js
+                )
 
                 if not self.is_running:
                     break
@@ -357,31 +443,36 @@ class ImageCrawlerApp(ctk.CTk):
                     self.update_status(f"마지막 페이지({page - 1}p) 도달 완료! 총 {total_count}장 저장됨", "green")
                     break
 
+                # 현재 페이지가 정상 존재하므로 직전 페이지(page - 1)는 마지막 페이지가 아님이 확정됨 -> 20장 미만 시 누락 재검증
+                if page > 1 and (page - 1) in page_records:
+                    prev_rec = page_records[page - 1]
+                    if prev_rec["saved_count"] < MIN_IMAGES_NON_LAST_PAGE:
+                        recovered = self.verify_and_recover_page(
+                            page - 1, prev_rec, session, pw_page, context, save_dir, use_js
+                        )
+                        total_count += recovered
+                        if prev_rec["saved_count"] < MIN_IMAGES_NON_LAST_PAGE:
+                            incomplete_pages.append((page - 1, prev_rec["saved_count"]))
+
+                if not self.is_running:
+                    break
+
                 prev_page_urls = current_page_urls
+                session.headers.update({"Referer": target_url})
                 self.update_status(
                     f"{page} 페이지 이미지 {len(current_page_urls)}개 발견, 다운로드 중...", "blue"
                 )
 
-                results = {}
-                with ThreadPoolExecutor(max_workers=5) as executor:
-                    future_to_idx = {
-                        executor.submit(self.download_single_image, session, url): idx
-                        for idx, url in enumerate(current_page_urls)
-                    }
-                    for future in as_completed(future_to_idx):
-                        idx = future_to_idx[future]
-                        data = future.result()
-                        if data is not None:
-                            results[idx] = data
-
-                page_saved = 0
-                for idx in sorted(results.keys()):
-                    img_data, ext = results[idx]
-                    total_count += 1
-                    page_saved += 1
-                    filename = f"p{page:03d}_{page_saved:03d}{ext}"
-                    with open(os.path.join(save_dir, filename), "wb") as f:
-                        f.write(img_data)
+                downloaded_set = set()
+                page_saved = self.download_urls_batch(
+                    session, current_page_urls, save_dir, page, 0, downloaded_set
+                )
+                total_count += page_saved
+                page_records[page] = {
+                    "url": target_url,
+                    "downloaded_urls": downloaded_set,
+                    "saved_count": page_saved,
+                }
 
                 if page_saved > 0:
                     last_saved_page = page
@@ -401,12 +492,11 @@ class ImageCrawlerApp(ctk.CTk):
                 time.sleep(1)
 
             if total_count > 0:
-                self.after(
-                    0,
-                    lambda: messagebox.showinfo(
-                        "수집 완료", f"총 {last_saved_page}페이지에서 {total_count}장의 이미지를 저장했습니다."
-                    ),
-                )
+                msg = f"총 {last_saved_page}페이지에서 {total_count}장의 이미지를 저장했습니다."
+                if incomplete_pages:
+                    warn_list = ", ".join([f"{p}p({cnt}장)" for p, cnt in incomplete_pages])
+                    msg += f"\n\n[주의] 재검증 후에도 20장 미만인 페이지: {warn_list}"
+                self.after(0, lambda m=msg: messagebox.showinfo("수집 완료", m))
 
         except Exception as e:
             self.update_status(f"실행 중 오류 발생:\n{str(e)}", "red")
